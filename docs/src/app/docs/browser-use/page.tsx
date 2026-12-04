@@ -31,6 +31,59 @@ export default function BrowserUsePage() {
     </tbody></table>
     <p>Adapters expose capabilities; an application must check them instead of assuming every backend supports every command. Hosted proxies and challenge detection can help diagnose access failures, but do not guarantee CAPTCHA-free access. Remote downloads and trace exports are currently disabled pending provider-specific artifact handling. See the <a href="https://github.com/porkytheblack/station/blob/main/packages/station-browser-use/REMOTE.md">remote browser guide</a>.</p>
 
+    <h3>Attach to an operator-managed Chromium browser</h3>
+    <p>A worker can use a browser-level <code>wss://</code> endpoint through a custom Playwright adapter. Load the URL from the worker&apos;s secret settings. For an example of obtaining an endpoint, see the <a href="https://cloudbrowser.tv/docs/connections">Cloudbrowser connection guide</a>.</p>
+    <p>This Node.js 24 example opens a fresh context for each Station session. Closing the session releases its context and connection. The browser and its original tabs stay with the operator. Save the adapter as <code>external-browser.mts</code>.</p>
+    <Code>{`import { chromium } from "playwright";
+import { BrowserUseError, type BrowserOpenOptions } from "station-browser-use";
+import { PlaywrightBrowserAdapter, type PlaywrightConnection } from "station-browser-use/playwright";
+
+export class ExternalChromiumAdapter extends PlaywrightBrowserAdapter {
+  override readonly name = "external-chromium";
+  readonly #endpoint: string;
+
+  constructor(endpoint: string) {
+    super({ timeoutMs: 15_000 });
+    const url = URL.parse(endpoint);
+    if (url?.protocol !== "wss:") throw new Error("Set a secure browser WebSocket URL.");
+    this.#endpoint = url.href;
+    Object.assign(this.capabilities, { downloads: false, tracing: false });
+  }
+
+  protected override async connectRemote(options: BrowserOpenOptions): Promise<PlaywrightConnection> {
+    if (options.profileId) throw new BrowserUseError("unsupported", "This adapter uses ephemeral contexts.");
+    const browser = await chromium.connectOverCDP(this.#endpoint, { timeout: 15_000 }).catch(() => {
+      throw new BrowserUseError("unavailable", "Could not attach to the authorized Chromium browser.");
+    });
+    try {
+      const context = await browser.newContext({ viewport: options.viewport, acceptDownloads: false });
+      return {
+        context,
+        isConnected: () => browser.isConnected(),
+        async close() {
+          try { await context.close(); }
+          finally { await browser.close(); }
+        },
+      };
+    } catch {
+      await browser.close();
+      throw new BrowserUseError("unavailable", "Could not create a Chromium browser context.");
+    }
+  }
+}`}</Code>
+    <Code>{`import { BrowserSessionManager } from "station-browser-use";
+import { ExternalChromiumAdapter } from "./external-browser.mts";
+
+const endpoint = process.env.BROWSER_CDP_URL;
+if (!endpoint) throw new Error("Set BROWSER_CDP_URL in the worker environment.");
+const browsers = new BrowserSessionManager(new ExternalChromiumAdapter(endpoint), 1);
+const session = await browsers.open();
+try {
+  console.log(await browsers.execute(session.id, { op: "pages" }));
+} finally {
+  await browsers.close();
+}`}</Code>
+
     <h3>Give an agent browser tools</h3>
     <p>Create one toolset per authorized workflow. Bind connection details and grants in your application; the model must not choose credentials or tenant identity.</p>
     <Code>{`import { BrowserUseClient, createBrowserAgentTools } from "station-browser-use/agent";
